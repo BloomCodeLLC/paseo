@@ -80,6 +80,41 @@ export function getMainListenAddress(listen: string): string {
   return parseSocketTarget(listen) ? listen : listen.split(",", 1)[0].trim();
 }
 
+export const MAX_MAIN_LISTEN_PORT_RETRIES = 100;
+
+export function isAddressInUseError(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "code" in error &&
+    (error as NodeJS.ErrnoException).code === "EADDRINUSE"
+  );
+}
+
+/**
+ * The next candidate after the main TCP port was taken, so a second daemon for a
+ * different home can start beside the first instead of failing on the shared
+ * default. Returns null for sockets, port 0 (the OS picks), the top of the
+ * range, and once the retry budget is spent.
+ */
+export function nextMainListenTarget(
+  current: ListenTarget,
+  retriesUsed: number,
+): ListenTarget | null {
+  if (current.type !== "tcp") return null;
+  if (current.port < 1 || current.port >= 65535) return null;
+  if (retriesUsed >= MAX_MAIN_LISTEN_PORT_RETRIES) return null;
+  return { type: "tcp", host: current.host, port: current.port + 1 };
+}
+
+/** Rewrite only the main address's port, keeping any extra TCP listeners. */
+export function replaceMainListenPort(listen: string, port: number): string {
+  const [main, ...extras] = splitListen(listen);
+  const target = parseListenString(main);
+  if (target.type !== "tcp") throw new Error(`Cannot renumber non-TCP listen address: ${listen}`);
+  return [formatListenTarget({ ...target, port }), ...extras].join(",");
+}
+
 function parseExtra(address: string) {
   const target = parseListenString(address);
   if (
@@ -239,7 +274,7 @@ export function createDaemonListeners(options: {
     getMain,
     getTailscaleNetwork = inspectTailscaleNetwork,
   } = options;
-  const [startupMain] = splitListen(listen);
+  let [startupMain] = splitListen(listen);
   const extras = createExtraListeners(http, retryMs);
   let stopped = false;
 
@@ -311,6 +346,10 @@ export function createDaemonListeners(options: {
   return {
     status,
     isTailscaleEndpoint,
+    /** Adopt a renumbered main address as the startup one, so a later reload of the persisted config does not report a spurious restart. */
+    adoptStartupMain(address: string) {
+      startupMain = address;
+    },
     async refreshStatus(localEndpoint?: string) {
       if (!stopped) await extras.retryWaiting();
       return status(localEndpoint);

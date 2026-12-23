@@ -29,6 +29,8 @@ paseo daemon start
 
 后台模式会从启动环境中剥离继承的 `PASEO_*` daemon 配置覆盖项，使 `config.json` 保持唯一事实来源。请通过 `paseo daemon config set` 或编辑 `$PASEO_HOME/config.json` 更新 [daemon 配置](/docs/configuration)。
 
+不同的 home 仍可能在默认端口 `127.0.0.1:6767` 上冲突。后台模式下 daemon 会依次尝试后续端口（最多 100 次），并把自身 `config.json` 中的 `daemon.listen` 改写为实际绑定的端口，因此 `paseo daemon status --home <path>` 显示的地址就是该 home 其他命令使用的地址。使用 `PASEO_LISTEN` 在前台模式固定端口时不会自动改号，请改环境变量的值。
+
 ### 前台部署模式 {#foreground-deployment-mode}
 
 当由 systemd、Docker 或其他进程管理器托管 daemon 时，使用 `paseo daemon run`：

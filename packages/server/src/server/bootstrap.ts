@@ -52,6 +52,9 @@ import {
   parseListenString,
   formatListenTarget,
   splitListen,
+  isAddressInUseError,
+  nextMainListenTarget,
+  replaceMainListenPort,
   type ListenTarget,
   type TailscaleNetwork,
 } from "./listeners.js";
@@ -166,6 +169,7 @@ import { createOrchestrationSkills } from "./orchestration-skills/index.js";
 import {
   resolveReloadableConfig,
   resolveListenAddress,
+  editPersistedConfig,
   type ResolvedDaemonSettings,
   type CliConfigOverrides,
 } from "./config.js";
@@ -2316,17 +2320,61 @@ async function assemblePaseoDaemon({
       if (listenTarget.type === "socket" && !sharedEndpoint) {
         await removeStaleUnixSocket(listenTarget.path);
       }
-      // Start main HTTP server
+      // Start main HTTP server. A config-file listen (no env/CLI override) renumbers
+      // past a taken port so a second daemon home can run beside the first; an
+      // env-pinned deployment port keeps failing fast, and programmatic configs
+      // (no configReload) keep exact-port semantics.
+      let activeListenTarget = listenTarget;
+      let listenPortRetries = 0;
+      const canRenumberListen = config.configReload !== undefined && !isListenOverridden(config);
+      const persistRenumberedListen = (bound: ListenTarget): void => {
+        if (bound.type !== "tcp" || listenTarget.type !== "tcp") return;
+        if (bound.port === listenTarget.port) return;
+        const listen = replaceMainListenPort(config.listen, bound.port);
+        try {
+          editPersistedConfig(config.paseoHome, "daemon.listen", { value: listen });
+        } catch (err) {
+          logger.warn(
+            { err, listen },
+            "Daemon port was in use and renumbered, but config.json could not be updated",
+          );
+          return;
+        }
+        config.listen = listen;
+        daemonConfigStore.adoptPersistedListen(listen);
+        listeners.adoptStartupMain(formatListenTarget(bound) ?? listen);
+        logger.info(
+          { from: formatListenTarget(listenTarget), to: listen },
+          "Daemon listen port was in use; updated daemon.listen in config.json",
+        );
+      };
       await new Promise<void>((resolve, reject) => {
         const onError = (err: Error) => {
           httpServer.off("listening", onListening);
+          const next =
+            canRenumberListen && isAddressInUseError(err)
+              ? nextMainListenTarget(activeListenTarget, listenPortRetries)
+              : null;
+          if (next && next.type === "tcp") {
+            listenPortRetries += 1;
+            activeListenTarget = next;
+            logger.warn(
+              { host: next.host, port: next.port },
+              "Daemon listen port is in use; retrying on the next port",
+            );
+            httpServer.once("error", onError);
+            httpServer.once("listening", onListening);
+            httpServer.listen(next.port, next.host);
+            return;
+          }
           reject(err);
         };
         const onListening = () => {
           httpServer.off("error", onError);
           mainStarted = true;
           const logAndResolve = async () => {
-            boundListenTarget = resolveBoundListenTarget(listenTarget, httpServer);
+            boundListenTarget = resolveBoundListenTarget(activeListenTarget, httpServer);
+            persistRenumberedListen(boundListenTarget);
             if (!loopbackAgentEndpoint) {
               throw new Error("Loopback agent endpoint was not initialized");
             }
@@ -2551,10 +2599,10 @@ async function assemblePaseoDaemon({
         httpServer.once("error", onError);
         httpServer.once("listening", onListening);
 
-        if (listenTarget.type === "tcp") {
-          httpServer.listen(listenTarget.port, listenTarget.host);
+        if (activeListenTarget.type === "tcp") {
+          httpServer.listen(activeListenTarget.port, activeListenTarget.host);
         } else {
-          httpServer.listen(listenTarget.path);
+          httpServer.listen(activeListenTarget.path);
         }
       });
 

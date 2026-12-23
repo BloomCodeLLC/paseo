@@ -31,6 +31,8 @@ paseo daemon start
 
 Background mode strips inherited `PASEO_*` daemon setting overrides from the launch environment so `config.json` stays the single source of truth. Update [daemon configuration](/docs/configuration) with `paseo daemon config set` or by editing `$PASEO_HOME/config.json`.
 
+Separate homes can still collide on the default `127.0.0.1:6767`. In background mode the daemon then retries the next ports (up to 100) and rewrites `daemon.listen` in its own `config.json` to the port it bound, so `paseo daemon status --home <path>` shows the address that other commands for that home use. A port pinned with `PASEO_LISTEN` in foreground mode is not renumbered; change the environment value instead.
+
 ### Foreground deployment mode
 
 Use `paseo daemon run` when systemd, Docker, or another process supervisor owns the daemon:

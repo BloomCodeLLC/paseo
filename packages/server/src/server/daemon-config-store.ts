@@ -791,6 +791,12 @@ export class DaemonConfigStore {
     this.listeners = listeners;
   }
 
+  /** Adopt a listen address the daemon itself rewrote in config.json at startup (port renumbering after a collision). */
+  public adoptPersistedListen(listen: string): void {
+    this.startupPersisted.daemon = { ...this.startupPersisted.daemon, listen };
+    this.lastKnownPersisted.daemon = { ...this.lastKnownPersisted.daemon, listen };
+  }
+
   public attachPasswordOwner(owner: DaemonPasswordReloadOwner): void {
     this.passwordOwner = owner;
   }

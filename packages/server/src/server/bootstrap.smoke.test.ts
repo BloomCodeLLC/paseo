@@ -775,6 +775,86 @@ describe("paseo daemon bootstrap", () => {
     }
   });
 
+  test("renumbers a taken config-file listen port, persists daemon.listen, and reloads clean", async () => {
+    const paseoHomeRoot = await mkdtemp(path.join(os.tmpdir(), "paseo-renumber-"));
+    const paseoHome = path.join(paseoHomeRoot, ".paseo");
+    await mkdir(paseoHome, { recursive: true });
+    // Occupy a below-ephemeral port inside the daemon's retry budget, with the
+    // following ports left free for the renumbering to land on.
+    let blocker: NetServer | null = null;
+    let takenPort = 0;
+    for (let attempt = 0; attempt < 50 && !blocker; attempt += 1) {
+      const candidate = 20_000 + Math.floor(Math.random() * 10_000);
+      const occupant = createNetServer();
+      try {
+        await listenOn(occupant, candidate, "127.0.0.1");
+      } catch {
+        continue;
+      }
+      const probe = createNetServer();
+      try {
+        await listenOn(probe, candidate + 1, "127.0.0.1");
+        await new Promise<void>((resolve) => probe.close(() => resolve()));
+      } catch {
+        await new Promise<void>((resolve) => occupant.close(() => resolve()));
+        continue;
+      }
+      blocker = occupant;
+      takenPort = candidate;
+    }
+    if (!blocker) throw new Error("No occupiable test port found");
+
+    const configPath = path.join(paseoHome, "config.json");
+    await writeFile(
+      configPath,
+      JSON.stringify({
+        version: 1,
+        daemon: { listen: `127.0.0.1:${takenPort}`, relay: { enabled: false } },
+      }),
+      "utf-8",
+    );
+    const config = loadConfig(paseoHome, { env: {} });
+    config.agentClients = createTestAgentClients();
+    config.agentStoragePath = path.join(paseoHome, "agents");
+    config.speech = {
+      providers: {
+        dictationStt: { provider: "local", explicit: true, enabled: false },
+        voiceTurnDetection: { provider: "local", explicit: true, enabled: false },
+        voiceStt: { provider: "local", explicit: true, enabled: false },
+        voiceTts: { provider: "local", explicit: true, enabled: false },
+      },
+    };
+    const daemon = await createPaseoDaemon(config, pino({ level: "silent" }), {
+      builtinPlugins: new BuiltinPluginLoader(undefined, []),
+      lazyTerminalWorker: true,
+    });
+    let client: DaemonClient | null = null;
+    try {
+      await daemon.start();
+      const target = daemon.getListenTarget();
+      if (!target || target.type !== "tcp") throw new Error("Expected a TCP listener");
+      expect(target.port).toBeGreaterThan(takenPort);
+      const persisted = JSON.parse(await readFile(configPath, "utf-8")) as {
+        daemon: { listen: string };
+      };
+      expect(persisted.daemon.listen).toBe(`127.0.0.1:${target.port}`);
+      expect((await fetch(`http://127.0.0.1:${target.port}/api/health`)).status).toBe(200);
+
+      client = new DaemonClient({
+        url: `ws://127.0.0.1:${target.port}/ws`,
+        appVersion: "0.4.0",
+      });
+      await client.connect();
+      const reload = await client.reloadDaemonConfig("after-renumber");
+      expect(reload.restartRequiredPaths).not.toContain("daemon.listen");
+    } finally {
+      await client?.close().catch(() => undefined);
+      await daemon.stop().catch(() => undefined);
+      await new Promise<void>((resolve) => blocker!.close(() => resolve()));
+      await rm(paseoHomeRoot, { recursive: true, force: true });
+    }
+  });
+
   function httpGetWithHost(
     port: number,
     host: string,

@@ -7,6 +7,9 @@ import {
   createDaemonListeners,
   createExtraListeners,
   inspectTailscaleNetwork,
+  isAddressInUseError,
+  nextMainListenTarget,
+  replaceMainListenPort,
   splitListen,
 } from "./listeners.js";
 
@@ -17,6 +20,44 @@ test.each([
   String.raw`pipe://\\.\pipe\paseo,qa`,
 ])("preserves the legacy socket or pipe path %s", (listen) => {
   expect(splitListen(listen)).toEqual([listen]);
+});
+
+test("renumbers only the main listen port and keeps extra listeners", () => {
+  expect(replaceMainListenPort("127.0.0.1:6767,100.101.102.103:6767", 6768)).toBe(
+    "127.0.0.1:6768,100.101.102.103:6767",
+  );
+  expect(replaceMainListenPort("[::1]:6767", 6769)).toBe("[::1]:6769");
+  expect(replaceMainListenPort("6767", 6770)).toBe("127.0.0.1:6770");
+  expect(() => replaceMainListenPort("/tmp/paseo.sock", 6768)).toThrow(/non-TCP/);
+});
+
+test("hands out the next port until the retry budget or range ends", () => {
+  const target = { type: "tcp", host: "127.0.0.1", port: 6767 } as const;
+  expect(nextMainListenTarget(target, 0)).toEqual({ ...target, port: 6768 });
+  expect(nextMainListenTarget(target, 100)).toBeNull();
+  expect(nextMainListenTarget({ ...target, port: 0 }, 0)).toBeNull();
+  expect(nextMainListenTarget({ ...target, port: 65535 }, 0)).toBeNull();
+  expect(nextMainListenTarget({ type: "socket", path: "/tmp/paseo.sock" }, 0)).toBeNull();
+  expect(isAddressInUseError(Object.assign(new Error("taken"), { code: "EADDRINUSE" }))).toBe(true);
+  expect(isAddressInUseError(new Error("other"))).toBe(false);
+  expect(isAddressInUseError(null)).toBe(false);
+});
+
+test("adopting a renumbered startup main makes the persisted listen reload-clean", async () => {
+  const listeners = createDaemonListeners({
+    http: createServer(),
+    listen: "127.0.0.1:6767",
+    overridden: false,
+    getMain: () => ({ type: "tcp", host: "127.0.0.1", port: 6768 }),
+    getTailscaleNetwork: () => ({ addresses: [], otherAddresses: new Set() }),
+  });
+  try {
+    expect(await listeners.apply("127.0.0.1:6768")).toMatchObject({ restartRequired: true });
+    listeners.adoptStartupMain("127.0.0.1:6768");
+    expect(await listeners.apply("127.0.0.1:6768")).toMatchObject({ restartRequired: false });
+  } finally {
+    await listeners.stop();
+  }
 });
 
 test("retries an occupied extra listener and serves the original HTTP handler", async () => {
