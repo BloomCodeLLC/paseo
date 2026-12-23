@@ -55,6 +55,8 @@ import type { SessionMcp } from "./session-mcp.js";
 /** Exceeds 3x OpenCode's 15s SSE keepalive heartbeat so half-open sockets reconnect without thrashing idle streams. */
 const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 45_000;
 const MAX_TURN_ID_CACHE_ENTRIES = 1_000;
+const RECONNECT_BACKOFF_MIN_MS = 250;
+const RECONNECT_BACKOFF_MAX_MS = 5_000;
 
 function rememberBounded(map: Map<string, string>, key: string, value: string): void {
   map.set(key, value);
@@ -99,6 +101,7 @@ export class OpenCodeV2Session implements AgentSession {
   private streamAbort = new AbortController();
   private exited = false;
   private reconnecting: Promise<void> | null = null;
+  private reconnectLoop: Promise<void> | null = null;
   private connectionSync: Promise<void> | null = null;
   private connectionDirty = false;
   private sync: Promise<void> = Promise.resolve();
@@ -265,8 +268,44 @@ export class OpenCodeV2Session implements AgentSession {
       this.background.disconnect(true);
       this.streamAbort.abort(error);
       this.turns.fail(error);
+      this.scheduleReconnect();
       return undefined;
     });
+  }
+  private scheduleReconnect() {
+    if (this.closed || this.reconnectLoop) return;
+    this.reconnectLoop = this.runReconnectLoop().finally(() => {
+      this.reconnectLoop = null;
+      if (!this.closed && this.exited) this.scheduleReconnect();
+    });
+  }
+  private async runReconnectLoop() {
+    let attempt = 0;
+    while (!this.closed && this.exited) {
+      try {
+        await this.attemptReconnect();
+        attempt = 0;
+        if (!this.exited) return;
+      } catch (error) {
+        if (this.closed) return;
+        const wait = Math.min(
+          RECONNECT_BACKOFF_MIN_MS * 2 ** Math.min(attempt, 10),
+          RECONNECT_BACKOFF_MAX_MS,
+        );
+        attempt += 1;
+        this.logger.warn(
+          { error: toDiagnosticErrorMessage(error), attempt, retryInMs: wait },
+          "OpenCode reconnect failed; retrying",
+        );
+        await delay(wait, undefined, { signal: this.abort.signal }).catch(() => undefined);
+      }
+    }
+  }
+  private attemptReconnect() {
+    this.reconnecting ??= this.reconnect().finally(() => {
+      this.reconnecting = null;
+    });
+    return this.reconnecting;
   }
   private async configureConnection() {
     const location = { directory: this.config.cwd };
@@ -315,22 +354,16 @@ export class OpenCodeV2Session implements AgentSession {
   }
   private async reconnectIfExited() {
     if (this.closed) throw new Error("OpenCode session is closed");
-    if (!this.exited) return;
-    this.reconnecting ??= this.reconnect().finally(() => {
-      this.reconnecting = null;
-    });
-    await this.reconnecting;
+    if (!this.exited && !this.reconnecting) return;
+    this.scheduleReconnect();
+    await this.attemptReconnect();
   }
   private async reconnect() {
     if (!this.acquire) throw new Error("OpenCode helper server exited");
     await this.stream;
     await this.connectionSync?.catch(() => undefined);
     await this.sync.catch(() => undefined);
-    await this.connection
-      .unbindSession(this.id, this.config.cwd)
-      .catch((error: unknown) =>
-        this.logger.warn({ error }, "Could not unbind the OpenCode Paseo bridge"),
-      );
+    // The previous connection exited; unbinding through its dead transport would only log noise.
     const next = await this.acquire();
     if (this.closed) {
       await next.release();
@@ -891,12 +924,14 @@ export class OpenCodeV2Session implements AgentSession {
     await this.stream;
     await this.connectionSync?.catch(() => undefined);
     await this.reconnecting?.catch(() => undefined);
+    await this.reconnectLoop?.catch(() => undefined);
     await this.sync.catch(() => undefined);
-    await this.connection
-      .unbindSession(this.id, this.config.cwd)
-      .catch((error: unknown) =>
-        this.logger.warn({ error }, "Could not unbind the OpenCode Paseo bridge"),
-      );
+    if (!this.exited)
+      await this.connection
+        .unbindSession(this.id, this.config.cwd)
+        .catch((error: unknown) =>
+          this.logger.warn({ error }, "Could not unbind the OpenCode Paseo bridge"),
+        );
     this.unbind?.();
     try {
       if (!this.persist) await this.client.session.remove({ sessionID: this.id });

@@ -170,6 +170,7 @@ interface TurnOptions {
 interface Turn {
   output?: ReturnType<typeof structuredOutput>;
   id: string;
+  adopted: boolean;
   submitted: Promise<void>;
   completion: Promise<void>;
   settle(): void;
@@ -217,7 +218,12 @@ export class SessionTurns {
   close() {
     if (this.turn) this.release(this.turn);
   }
-  private createTurn(submitted: Promise<void>, accepted: boolean, output?: Turn["output"]): Turn {
+  private createTurn(
+    submitted: Promise<void>,
+    accepted: boolean,
+    output?: Turn["output"],
+    adopted = false,
+  ): Turn {
     let settle!: () => void;
     const completion = new Promise<void>((resolve) => {
       settle = resolve;
@@ -228,6 +234,7 @@ export class SessionTurns {
       completion,
       settle,
       accepted,
+      adopted,
       output,
       requestDenied: false,
       interruptRequested: false,
@@ -243,7 +250,17 @@ export class SessionTurns {
   async startTurn(prompt: AgentPromptInput, options?: AgentRunOptions) {
     await this.stopping;
     if (this.options.signal.aborted) throw new Error("OpenCode session is closed");
-    if (this.turn) throw new Error("OpenCode session already has an active turn");
+    if (this.turn) {
+      if (!this.turn.adopted) throw new Error("OpenCode session already has an active turn");
+      // A reconnect can observe an execution that is still active in OpenCode. Treat the
+      // next prompt as a steer into that live turn instead of rejecting it as busy.
+      const adopted = this.turn;
+      if (options?.outputSchema !== undefined)
+        adopted.output = structuredOutput(options.outputSchema);
+      adopted.adopted = false;
+      void this.submit(adopted, prompt, () => {}, options);
+      return { turnId: adopted.id };
+    }
     let accept!: () => void;
     const submitted = new Promise<void>((resolve) => {
       accept = resolve;
@@ -586,6 +603,6 @@ export class SessionTurns {
   }
   private observeActiveTurn() {
     if (this.turn || this.options.signal.aborted) return;
-    this.createTurn(Promise.resolve(), true);
+    this.createTurn(Promise.resolve(), true, undefined, true);
   }
 }

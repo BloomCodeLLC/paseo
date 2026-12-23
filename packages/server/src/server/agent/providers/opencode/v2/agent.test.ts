@@ -24,6 +24,10 @@ function terminalEvents(events: AgentStreamEvent[]) {
   );
 }
 
+function turnStartedEvent(events: AgentStreamEvent[]) {
+  return events.find((event) => event.type === "turn_started");
+}
+
 function toolCallEvents(events: AgentStreamEvent[], callId: string) {
   return events.filter(
     (event) =>
@@ -935,7 +939,7 @@ describe("OpenCode v2 session lifecycle", () => {
     },
   );
 
-  test("reconnects after a helper exits and restores session configuration on the next turn", async () => {
+  test("reconnects automatically after a helper exits and restores session configuration on the next turn", async () => {
     const first = new V2Harness();
     const second = new V2Harness(1);
     let exit!: (error: Error) => void;
@@ -973,7 +977,7 @@ describe("OpenCode v2 session lifecycle", () => {
     await expect.poll(() => first.prompts).toEqual(["before exit"]);
     exit(new Error("helper exited"));
     await expect(running).rejects.toThrow("helper exited");
-    expect(acquisitions).toBe(1);
+    await expect.poll(() => acquisitions).toBe(2);
     try {
       expect((await session.run("after exit")).finalText).toBe("recovered");
       expect(second.prompts).toEqual(["after exit"]);
@@ -986,6 +990,82 @@ describe("OpenCode v2 session lifecycle", () => {
       await session.close();
     }
     await expect(session.startTurn("after close")).rejects.toThrow("OpenCode session is closed");
+  });
+
+  test("retries automatic reconnect with backoff until the runtime is available", async () => {
+    const first = new V2Harness();
+    const second = new V2Harness(1);
+    let exit!: (error: Error) => void;
+    const exited = new Promise<Error>((resolve) => {
+      exit = resolve;
+    });
+    let acquisitions = 0;
+    const client = new OpenCodeV2AgentClient({
+      logger: createTestLogger(),
+      runtime: {
+        acquire: async () => {
+          acquisitions += 1;
+          if (acquisitions === 1) return { ...first.connection, exited };
+          if (acquisitions === 2) throw new Error("OpenCode v2 service is unavailable");
+          return second.connection;
+        },
+        shutdown: async () => undefined,
+      },
+    });
+    const session = await client.createSession({ provider: "opencode", cwd: "/tmp/project" });
+    try {
+      exit(new Error("helper exited"));
+      await expect.poll(() => acquisitions, { timeout: 3_000 }).toBe(3);
+      await expect.poll(() => first.releases).toBe(1);
+      await expect(session.getRuntimeInfo()).resolves.toMatchObject({ sessionId: "session" });
+    } finally {
+      await session.close();
+    }
+  });
+
+  test("accepts a prompt after reconnecting to a server that reports the session active", async () => {
+    const first = new V2Harness();
+    const second = new V2Harness(1);
+    second.active = true;
+    second.autoComplete = false;
+    let exit!: (error: Error) => void;
+    const exited = new Promise<Error>((resolve) => {
+      exit = resolve;
+    });
+    let acquisitions = 0;
+    const client = new OpenCodeV2AgentClient({
+      logger: createTestLogger(),
+      runtime: {
+        acquire: async () => {
+          acquisitions += 1;
+          return acquisitions === 1 ? { ...first.connection, exited } : second.connection;
+        },
+        shutdown: async () => undefined,
+      },
+    });
+    const session = await client.createSession({ provider: "opencode", cwd: "/tmp/project" });
+    const events: AgentStreamEvent[] = [];
+    session.subscribe((event) => events.push(event));
+    try {
+      exit(new Error("helper exited"));
+      await expect
+        .poll(() => turnStartedEvent(events))
+        .toMatchObject({ type: "turn_started", turnId: expect.any(String) });
+      const adoptedTurnId = turnStartedEvent(events)?.turnId;
+      expect(adoptedTurnId).toBeDefined();
+
+      const started = await session.startTurn("after restart");
+      expect(started.turnId).toBe(adoptedTurnId);
+      await expect.poll(() => second.prompts).toEqual(["after restart"]);
+      second.finishExecution();
+      await expect.poll(() => terminalEvents(events)).toHaveLength(1);
+      expect(terminalEvents(events)[0]).toMatchObject({
+        type: "turn_completed",
+        turnId: adoptedTurnId,
+      });
+    } finally {
+      await session.close();
+    }
   });
   test("fails initialization when the event stream ends before connecting", async () => {
     const harness = new V2Harness();

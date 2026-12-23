@@ -75,34 +75,63 @@ export interface V2RuntimeAcquireOptions {
   dedicated?: V2DedicatedLaunch;
 }
 
+function selectedExplicitServer(
+  selected: OpenCodeServiceSelection | undefined,
+  options: V2RuntimeOptions,
+): ExternalOpenCodeServer | undefined {
+  if (selected?.kind === "explicit") return selected.server;
+  if (selected?.kind === "owned") return undefined;
+  return (
+    options.externalServer ??
+    resolveExternalOpenCodeServer({
+      ...globalThis.process.env,
+      ...options.settings?.env,
+    })
+  );
+}
+
+function fixedSelection(
+  selected: OpenCodeServiceSelection | undefined,
+  explicit: ExternalOpenCodeServer | undefined,
+): OpenCodeServiceSelection | null {
+  if (selected?.kind === "owned") return selected;
+  if (explicit) return { kind: "explicit", server: explicit };
+  return null;
+}
+
 // The runtime owns a credential for each subprocess; sessions only receive its authenticated client.
 export class V2Runtime {
   private current: Promise<Generation> | null = null;
   private generations = new Set<Generation>();
   private starts = new Set<Promise<Generation>>();
   private closed = false;
-  private readonly selection: Promise<OpenCodeServiceSelection>;
+  private readonly fixedSelection: OpenCodeServiceSelection | null;
+  private discoveredService = false;
 
   constructor(private readonly options: V2RuntimeOptions) {
-    this.selection = options.selection
-      ? Promise.resolve(options.selection)
-      : selectOpenCodeService({
-          explicit:
-            options.externalServer ??
-            resolveExternalOpenCodeServer({
-              ...globalThis.process.env,
-              ...options.settings?.env,
-            }),
-          env: options.settings?.env,
-        });
+    const selected = options.selection;
+    if (selected?.kind === "discovered") this.discoveredService = true;
+    const explicit = selectedExplicitServer(selected, options);
+    this.fixedSelection = fixedSelection(selected, explicit);
+  }
+
+  private async resolveSelection(): Promise<OpenCodeServiceSelection> {
+    if (this.fixedSelection) return this.fixedSelection;
+    const selection = await selectOpenCodeService({ env: this.options.settings?.env });
+    if (selection.kind === "discovered") {
+      this.discoveredService = true;
+      return selection;
+    }
+    // While a previously discovered service is restarting, do not fall back to spawning our own.
+    if (selection.kind === "owned" && this.discoveredService)
+      throw new Error("OpenCode v2 service is unavailable");
+    return selection;
   }
 
   async acquire(input: V2RuntimeAcquireOptions = {}): Promise<V2Connection> {
     if (this.closed) throw new Error("OpenCode runtime is closed");
     input.signal?.throwIfAborted();
     this.assertBridgePort();
-    const selection = await raceProviderRefreshAbort(input.signal, this.selection);
-    if (selection.kind === "explicit") this.assertExplicitConfiguration();
     const pending = input.dedicated
       ? this.startTracked(input.dedicated)
       : (this.current ??= this.startTracked());
@@ -211,7 +240,8 @@ export class V2Runtime {
   }
 
   private async start(dedicated: V2DedicatedLaunch | undefined): Promise<Generation> {
-    const selection = await this.selection;
+    const selection = await this.resolveSelection();
+    if (selection.kind === "explicit") this.assertExplicitConfiguration();
     if (dedicated && selection.kind === "explicit")
       throw new Error(
         "OpenCode is configured to use an existing server, so Paseo cannot start it behind a launch wrap",

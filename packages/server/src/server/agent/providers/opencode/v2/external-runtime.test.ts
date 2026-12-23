@@ -1,4 +1,7 @@
 import { getEventListeners } from "node:events";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { createServer, type Server } from "node:http";
 import { createServer as createNetServer } from "node:net";
 
@@ -176,6 +179,84 @@ describe("V2Runtime against an external server", () => {
     await runtime.shutdown();
   });
 
+  test("rediscovers a restarted service when its address and credential change", async () => {
+    const directory = await mkdtemp(path.join(tmpdir(), "paseo-service-restart-"));
+    const serviceFile = path.join(directory, "opencode", "service.json");
+    await mkdir(path.dirname(serviceFile), { recursive: true });
+    const startService = async (password: string, pid: number) => {
+      const requests: Array<string | undefined> = [];
+      const service = createServer((request, response) => {
+        requests.push(request.headers.authorization);
+        if (request.url !== "/api/info") {
+          response.writeHead(404);
+          response.end();
+          return;
+        }
+        const expected = `Basic ${Buffer.from(`opencode:${password}`).toString("base64")}`;
+        if (request.headers.authorization !== expected) {
+          response.writeHead(401);
+          response.end();
+          return;
+        }
+        response.writeHead(200, { "content-type": "application/json" });
+        response.end(JSON.stringify({ version: "2.4.2", pid, urls: [], paths: { tmp: "/tmp" } }));
+      });
+      const port = await listen(service);
+      const url = `http://127.0.0.1:${port}`;
+      await writeFile(
+        serviceFile,
+        JSON.stringify({ url, password, pid, version: "2.4.2", state: "ready" }),
+      );
+      return { service, url, password, pid, requests };
+    };
+    const first = await startService("first-secret", 101);
+    const runtime = new V2Runtime({
+      logger: createTestLogger(),
+      settings: { env: { XDG_STATE_HOME: directory } },
+      // The provider selects the discovered service when creating its client; the runtime must
+      // still refresh that endpoint on later starts after the service restarts.
+      selection: {
+        kind: "discovered",
+        server: { url: first.url, password: first.password },
+      },
+    });
+    let second: Awaited<ReturnType<typeof startService>> | undefined;
+    try {
+      const connection = await runtime.acquire();
+      expect(first.requests.length).toBeGreaterThan(0);
+      expect(
+        first.requests.every(
+          (auth) => auth === `Basic ${Buffer.from("opencode:first-secret").toString("base64")}`,
+        ),
+      ).toBe(true);
+
+      await close(first.service);
+      await expect(connection.client.server.info()).rejects.toThrow();
+      // The first request may hit a pooled keep-alive socket; the retry sees ECONNREFUSED.
+      await expect(connection.client.server.info()).rejects.toThrow();
+      await connection.exited;
+      await new Promise((resolve) => setImmediate(resolve));
+
+      second = await startService("second-secret", 202);
+      const replacement = await runtime.acquire();
+      expect(replacement.client).not.toBe(connection.client);
+      const info = await replacement.client.server.info();
+      expect(info.pid).toBe(202);
+      expect(second.requests.length).toBeGreaterThan(0);
+      expect(
+        second.requests.every(
+          (auth) => auth === `Basic ${Buffer.from("opencode:second-secret").toString("base64")}`,
+        ),
+      ).toBe(true);
+
+      await connection.release();
+      await replacement.release();
+    } finally {
+      await runtime.shutdown();
+      if (second) await close(second.service).catch(() => undefined);
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
   test("selects the external server from provider environment", async () => {
     const paths: Array<string | undefined> = [];
     server = createServer((request, response) => {
